@@ -3,7 +3,7 @@
 Nowe oprogramowanie do analizatora antenowego SWR Scanner na Arduino, napisane z pomocą AI.
 Płytka skanera nie wymaga żadnych modyfikacji.
 
-Aktualna wersja: **2.4.0**
+Aktualna wersja: **2.4.1**
 
 Opis, zdjęcia i film: [artykuł na vhf.com.pl](https://vhf.com.pl/artykuly/arduino-swr-scanner-v2-nowe-oprogramowanie-napisane-z-pomoca-ai)
 
@@ -53,7 +53,7 @@ bash flash.sh
 
 ## Kalibracja
 
-Potrzebne są rezystory 50, 75, 100, 150, 250 i 400 omów. Minimum to 50, 100 i 250 omów.
+Potrzebne są rezystory 50, 100, 150, 250 i 400 omów. Minimum to 50, 100 i 250 omów.
 Skaner prowadzi krok po kroku i zapamiętuje wynik po wyłączeniu zasilania.
 Na pierwszym ekranie kalibracji wciśnięcie obu przycisków naraz przywraca ustawienia fabryczne.
 

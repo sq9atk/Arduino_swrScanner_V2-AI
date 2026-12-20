@@ -312,9 +312,11 @@ ISR(ADC_vect) {
 // tak samo dla każdego rezystora. NIE dzielić przez FWD^2: na długim kablu FWD zmienia się
 // prawie 3x z samą fazą i kwadrat robi z tego fałszywe doliny SWR.
 // Poniżej SWR ~1,5 detektor REF prawie nie przewodzi: 50 i 75 Ω są nierozróżnialne.
+// Dlatego 75 Ω NIE jest punktem tabeli (robiło schodek 1,5 -> 1 na wykresie): od 50 Ω do
+// pierwszego pewnego pomiaru (86 Ω = 1,72) idzie prosta, a jej środek wylicza smoothLow().
 const float    LEVEL_SLOPE = 0.0070;                   // spadek poziomu na MHz
-const uint16_t CAL_X[]   PROGMEM = { 140, 240, 1120, 2075, 5955, 8345, 10525, 13890, 15170 };
-const uint16_t CAL_SWR[] PROGMEM = { 100, 150,  172,  200,  300,  400,   500,   800,  1000 };
+const uint16_t CAL_X[]   PROGMEM = { 140, 630, 1120, 2075, 5955, 8345, 10525, 13890, 15170 };
+const uint16_t CAL_SWR[] PROGMEM = { 100, 136,  172,  200,  300,  400,   500,   800,  1000 };
 const uint8_t  CAL_N = sizeof(CAL_X) / sizeof(CAL_X[0]);
 
 uint16_t _calX[CAL_N];                                 // tabela w użyciu: fabryczna albo z EEPROM
@@ -653,14 +655,13 @@ bool performScan() {                                   // true = przerwany
 
 // ============================================================ kalibracja użytkownika
 // Nie zapisujemy surowych x, tylko skalujemy tabelę fabryczną stosunkiem pomiar / CAL_REF.
-// Dzięki temu pominięte rezystory dostają poprawkę od sąsiadów, a 50 i 75 Ω (prawie ten sam x)
-// zachowują bezpieczny odstęp z tabeli.
-const uint8_t  CAL_STEPS = 6;
-const uint16_t CAL_OHM[CAL_STEPS]  PROGMEM = {  50,  75,  100,  150,   250,   400 };
-const uint8_t  CAL_NODE[CAL_STEPS] PROGMEM = {   0,   1,    3,    4,     6,     7 };   // indeks w CAL_X
-const uint16_t CAL_REF[CAL_STEPS]  PROGMEM = { 106, 146, 2075, 5955, 10525, 13890 };   // średni x z kalibracja/raw_*.txt
+// Dzięki temu pominięte rezystory dostają poprawkę od sąsiadów.
+const uint8_t  CAL_STEPS = 5;
+const uint16_t CAL_OHM[CAL_STEPS]  PROGMEM = {  50,  100,  150,   250,   400 };
+const uint8_t  CAL_NODE[CAL_STEPS] PROGMEM = {   0,    3,    4,     6,     7 };   // indeks w CAL_X
+const uint16_t CAL_REF[CAL_STEPS]  PROGMEM = { 106, 2075, 5955, 10525, 13890 };   // średni x z kalibracja/raw_*.txt
 const uint16_t X_OPEN_MIN = 12500, X_OPEN_MAX = 35000; // test bez obciążenia: sprawny układ ma ~21000
-const uint8_t  CAL_LOW   = 2;                          // węzły 0-1: próg diody, osobna grupa poprawek
+const uint8_t  CAL_LOW   = 1;                          // węzeł 0 (50 Ω): próg diody, osobna poprawka
 const uint16_t CAL_GAP   = 50;                         // minimalny odstęp x między węzłami
 const uint16_t CAL_MAGIC = 0xCA02;                     // zmień przy zmianie wzoru na x, CAL_N lub CAL_SWR
 
@@ -670,10 +671,15 @@ uint16_t calSum() {
     return s;
 }
 
+// Węzeł 1 zawsze w połowie między 0 a 2, czyli prosta bez schodka. Wołane też po odczycie
+// z EEPROM, więc kalibracje zapisane starszą wersją (z punktem 75 Ω) działają dalej.
+void smoothLow() { _calX[1] = _calX[0] + (_calX[2] - _calX[0]) / 2; }
+
 // EEPROM: suma kontrolna, potem tabela. Czysty EEPROM (0xFF) nie przejdzie sumy.
 void loadCal() {
     eeprom_read_block(_calX, (const void *)2, sizeof(_calX));
     if (eeprom_read_word((const uint16_t *)0) != calSum()) memcpy_P(_calX, CAL_X, sizeof(_calX));
+    smoothLow();
 }
 
 void saveCal() {
@@ -710,6 +716,7 @@ void buildCal(const uint16_t *meas) {                  // meas: średni x na kro
         if (v < prev + CAL_GAP) v = prev + CAL_GAP;    // tabela musi rosnąć (dzielenie w xToSWR)
         _calX[k] = prev = v;
     }
+    smoothLow();
 }
 
 // Średni x z całego pasma (~0,2 s na przebieg), < 0 = brak sygnału.
@@ -856,7 +863,7 @@ void calibrate() {
     for (uint8_t k = 0; k < CAL_ROWS; k++) memset(calRow(k), ' ', CAL_COLS);
     calLine(0, F("KALIBRACJA"), true);
     calLine(2, F("Przygotuj rezystory bezindukcyjne:"));
-    calLine(3, F("50, 75, 100, 150, 250, 400 om"));
+    calLine(3, F("50, 100, 150, 250, 400 om"));
     calLine(4, F("Minimum: 50, 100 i 250 om"));
     calLine(6, F("Krotki prawy = start"));
     calLine(7, F("Krotki lewy  = wyjscie"));
