@@ -890,7 +890,7 @@ static_assert(CAL_ROWS <= CAL_ROWS_TOP * 2, "pamiec znakow kalibracji nie miesci
 void splash() {
     color(C_TRACE);
     LCD.setPrintPos(110, 118); LCD.print(F("Arduino SWR Scanner"));
-    LCD.setPrintPos(126, 132); LCD.print(F("SQ9ATK  v2"));
+    LCD.setPrintPos(132, 132); LCD.print(F("SQ9ATK 2026"));
 }
 
 void setup() {
