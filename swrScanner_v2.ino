@@ -3,7 +3,12 @@
 //
 // Przyciski: krótki PRAWY/LEWY = przesuw osi X w prawo/lewo,
 //            długi PRAWY = przybliż, długi LEWY = oddal (z powtarzaniem), OBA = całe pasmo.
+//            OBA trzymane przy włączaniu zasilania = kalibracja rezystorami (wynik w EEPROM).
+//            PRAWY trzymany przy włączaniu = zmiana kolorów co 1 s: czarne tło, białe, oscyloskop (zapamiętane).
 
+
+
+#include <avr/eeprom.h>
 #include <SPI.h>
 #include <Ucglib.h>
 
@@ -21,12 +26,132 @@ const double DDS_FRQ_MAX = 32.0;       // MHz
 const double DDS_CLOCK   = 125.0;      // MHz
 
 const uint8_t ADC_OVS    = 16;         // próbek na kanał (oversampling)
-const uint8_t ADC_SETTLE = 10;         // odrzucone konwersje po zmianie f (~0,5 ms) – ustalenie detektora
+const uint8_t ADC_SETTLE = 80;         // odrzucone konwersje po zmianie f (~4,2 ms) – detektor REF ma stałą ~1 ms
 const float   ZERO_REF   = 2.8;        // odczyt detektorów przy uśpionym DDS (średnia z pomiarów)
 const float   ZERO_FWD   = 2.7;
 
 // ============================================================ wyświetlacz i geometria
-Ucglib_ILI9341_18x240x320_SWSPI LCD(8, 7, 6, 5, 4); // sclk, data, cd, cs, reset
+// Ucglib rysuje, ale bajty wysyłamy sami: piny znane przy kompilacji = sbi/cbi (2 takty, bez
+// wyłączania przerwań) zamiast szukania portu przy każdym bicie.
+#define LCD_SLOW 0                                     // 1 = wolny zegar, gdy na ekranie są śmieci (długie przewody)
+#if LCD_SLOW
+#define LCD_SETUP    __builtin_avr_delay_cycles(6)     // dane ustalone przed zboczem zegara
+#define LCD_HOLD     __builtin_avr_delay_cycles(6)
+#else
+#define LCD_SETUP    __asm__ __volatile__("nop")
+#define LCD_HOLD
+#endif
+#define LCD_SCLK_1   PORTB |= _BV(0)                   // D8
+#define LCD_SCLK_0   PORTB &= ~_BV(0)
+#define LCD_DATA_1   PORTD |= _BV(7)                   // D7
+#define LCD_DATA_0   PORTD &= ~_BV(7)
+const uint8_t LCD_CD = 6, LCD_CS = 5, LCD_RST = 4;     // PORTD: numer pinu = numer bitu
+const uint8_t CHAR_W = 6, CHAR_H = 12;                 // pole znaku: od y-10 do y+1
+
+#define LCD_BIT(n) LCD_DATA_0; if (v & _BV(n)) LCD_DATA_1; LCD_SETUP; LCD_SCLK_1; LCD_HOLD; LCD_SCLK_0
+void __attribute__((noinline)) lcdByte(uint8_t v) {
+    LCD_BIT(7); LCD_BIT(6); LCD_BIT(5); LCD_BIT(4); LCD_BIT(3); LCD_BIT(2); LCD_BIT(1); LCD_BIT(0);
+}
+
+#define LCD_CLK  LCD_SCLK_1; LCD_HOLD; LCD_SCLK_0; LCD_HOLD
+#define LCD_CLK8 LCD_CLK; LCD_CLK; LCD_CLK; LCD_CLK; LCD_CLK; LCD_CLK; LCD_CLK; LCD_CLK
+void __attribute__((noinline)) lcdBlack(uint16_t n) {  // n czarnych pikseli: same zera, rusza się tylko zegar
+    LCD_DATA_0;
+    while (n--) { LCD_CLK8; LCD_CLK8; LCD_CLK8; }
+}
+
+inline void lcdPin(uint8_t bit, bool v) { if (v) PORTD |= _BV(bit); else PORTD &= ~_BV(bit); }
+
+int16_t lcdCom(ucg_t *, int16_t msg, uint16_t arg, uint8_t *data) {
+    switch (msg) {
+        case UCG_COM_MSG_POWER_UP:
+            PORTD |= _BV(LCD_CD) | _BV(LCD_CS) | _BV(LCD_RST);
+            LCD_SCLK_0;
+            DDRB |= _BV(0);
+            DDRD |= _BV(7) | _BV(LCD_CD) | _BV(LCD_CS) | _BV(LCD_RST);
+            break;
+        case UCG_COM_MSG_DELAY:             delayMicroseconds(arg); break;
+        case UCG_COM_MSG_CHANGE_RESET_LINE: lcdPin(LCD_RST, arg); break;
+        case UCG_COM_MSG_CHANGE_CS_LINE:    lcdPin(LCD_CS, arg); break;
+        case UCG_COM_MSG_CHANGE_CD_LINE:    lcdPin(LCD_CD, arg); break;
+        case UCG_COM_MSG_SEND_BYTE:         lcdByte(arg); break;
+        case UCG_COM_MSG_REPEAT_3_BYTES:               // piksele w jednym kolorze
+            if (!(data[0] | data[1] | data[2])) lcdBlack(arg);
+            else while (arg--) { lcdByte(data[0]); lcdByte(data[1]); lcdByte(data[2]); }
+            break;
+    }                                                  // pozostałych komunikatów rysowanie linii nie używa
+    return 1;
+}
+
+// Znak: biblioteka "rysuje" go do mapy bitowej, potem idzie na ekran razem z tłem, jednym oknem.
+// Współrzędne ekranu bez obrotu: x' = 239 - y, y' = x.
+uint16_t _glyph[CHAR_W];
+int16_t  _glyphX, _glyphY;
+bool     _capture = false;
+
+ucg_int_t lcdDev(ucg_t *ucg, ucg_int_t msg, void *data) {
+    if (!_capture || msg != UCG_MSG_DRAW_L90FX) return ucg_dev_ili9341_18x240x320(ucg, msg, data);
+    int16_t x = ucg->arg.pixel.pos.x - _glyphX, y = ucg->arg.pixel.pos.y - _glyphY;
+    for (ucg_int_t n = ucg->arg.len; n > 0; n--) {
+        if (x >= 0 && x < CHAR_H && y >= 0 && y < CHAR_W) _glyph[y] |= 1 << x;
+        switch (ucg->arg.dir) { case 0: x++; break; case 1: y++; break; case 2: x--; break; default: y--; }
+    }
+    return 1;
+}
+
+// Schematy kolorów. Tło zawsze wysyłamy czarne (same zera = szybkie lcdBlack). Białe tło robi sam
+// ekran, odwracając kolory, dlatego wiersz TH_LIGHT zawiera kolory odwrócone (255 - kolor widoczny).
+enum { TH_DARK, TH_LIGHT, TH_SCOPE, THEMES };
+enum { C_TEXT, C_TRACE, C_GRID, C_RED, ROLES };
+const uint8_t PALETTE[THEMES][ROLES][3] PROGMEM = {
+    // napisy            wykres, wartości   siatka             rezonanse, kropka
+    { { 255, 255, 255 }, { 255, 255,   0 }, {   0, 200,   0 }, { 255,   0,   0 } },
+    { { 255, 255, 255 }, { 255, 125, 255 }, {  85,  40,  85 }, {   0, 255, 255 } },
+    { { 150, 200, 150 }, {  90, 255,  90 }, {   0,  90,   0 }, { 255,   0,   0 } },
+};
+uint8_t *const EE_THEME = (uint8_t *)32;               // EEPROM: numer schematu (0-19 zajmuje kalibracja)
+uint8_t _theme = TH_DARK;
+
+uint8_t pal(uint8_t role, uint8_t rgb) { return pgm_read_byte(&PALETTE[_theme][role][rgb]); }
+
+class FastLCD : public Ucglib {
+    void cmd(uint8_t c) { ucg_com_SetCDLineStatus(&ucg, 0); lcdByte(c); ucg_com_SetCDLineStatus(&ucg, 1); }
+    void range(uint8_t c, uint16_t a, uint16_t b) { cmd(c); lcdByte(a >> 8); lcdByte(a); lcdByte(b >> 8); lcdByte(b); }
+  public:
+    FastLCD() : Ucglib(lcdDev, ucg_ext_ili9341_18) {}
+    void begin(uint8_t fontMode) { ucg_Init(&ucg, dev_cb, ext_cb, lcdCom); ucg_SetFontMode(&ucg, fontMode); }
+
+    void invert(bool on) {                             // sprzętowe odwrócenie kolorów w ILI9341
+        ucg_com_SetCSLineStatus(&ucg, 0);
+        cmd(on ? 0x21 : 0x20);
+        ucg_com_SetCSLineStatus(&ucg, 1);
+    }
+
+    void drawChar(int x, int y, char c, bool value) {  // y = linia bazowa; value = kolor wartości, inaczej napisu
+        memset(_glyph, 0, sizeof(_glyph));
+        _glyphX = 238 - y; _glyphY = x;
+        _capture = true;
+        drawGlyph(x, y, 0, c);
+        _capture = false;
+
+        uint8_t role = value ? C_TRACE : C_TEXT, cr = pal(role, 0), cg = pal(role, 1), cb = pal(role, 2);
+        ucg_com_SetCSLineStatus(&ucg, 0);
+        cmd(0x36); lcdByte(0x08);                      // kierunek zapisu jak w Ucglib
+        range(0x2A, _glyphX, _glyphX + CHAR_H - 1);
+        range(0x2B, x, x + CHAR_W - 1);
+        cmd(0x2C);
+        for (uint8_t r = 0; r < CHAR_W; r++)
+            for (uint16_t m = 1; m < 1U << CHAR_H; m <<= 1) {
+                if (_glyph[r] & m) { lcdByte(cr); lcdByte(cg); lcdByte(cb); }
+                else lcdBlack(1);
+            }
+        ucg_com_SetCSLineStatus(&ucg, 1);
+    }
+};
+FastLCD LCD;
+
+void setTheme(uint8_t th) { _theme = th; LCD.invert(th == TH_LIGHT); }
+void color(uint8_t role)  { LCD.setColor(pal(role, 0), pal(role, 1), pal(role, 2)); }
 
 const int GRID_X_MIN = 22, GRID_X_MAX = 298;
 const int GRID_Y_MIN = 27, GRID_Y_MAX = 225;
@@ -183,33 +308,43 @@ ISR(ADC_vect) {
 
 // ============================================================ SWR
 // Kalibracja z pomiarów rezystorów 25-400 Ω (folder kalibracja/). Liczba z mostka:
-// x = REF / FWD^2 * 10^7. FWD^2, bo słaby REF rośnie na diodzie z kwadratem amplitudy –
-// spadek mocy DDS z częstotliwością skraca się sam i nie trzeba korekty przechyłu.
+// x = 20000 * REF / FWD / poziom(f). Poziom sygnału spada z częstotliwością o 0,70 % na MHz,
+// tak samo dla każdego rezystora. NIE dzielić przez FWD^2: na długim kablu FWD zmienia się
+// prawie 3x z samą fazą i kwadrat robi z tego fałszywe doliny SWR.
 // Poniżej SWR ~1,5 detektor REF prawie nie przewodzi: 50 i 75 Ω są nierozróżnialne.
-const uint16_t CAL_X[]   PROGMEM = { 250, 450, 1790, 3180, 8290, 10980, 13190, 16300, 17600 };
-const uint16_t CAL_SWR[] PROGMEM = { 100, 150,  172,  200,  300,   400,   500,   800,  1000 };
+const float    LEVEL_SLOPE = 0.0070;                   // spadek poziomu na MHz
+const uint16_t CAL_X[]   PROGMEM = { 140, 240, 1120, 2075, 5955, 8345, 10525, 13890, 15170 };
+const uint16_t CAL_SWR[] PROGMEM = { 100, 150,  172,  200,  300,  400,   500,   800,  1000 };
 const uint8_t  CAL_N = sizeof(CAL_X) / sizeof(CAL_X[0]);
 
-uint16_t calcSWR() {                                   // SWR x100
+uint16_t _calX[CAL_N];                                 // tabela w użyciu: fabryczna albo z EEPROM
+
+float calcX(float mhz) {                               // liczba z mostka, < 0 = brak sygnału
     float ref = adcSum[0] / (float)ADC_OVS - ZERO_REF;
     float fwd = adcSum[1] / (float)ADC_OVS - ZERO_FWD;
-    if (fwd < 5) return 1000;                          // brak sygnału ≠ idealne dopasowanie
-    float x = 1e7 * ref / (fwd * fwd);
-    uint16_t x0 = pgm_read_word(&CAL_X[0]), s0 = pgm_read_word(&CAL_SWR[0]);
+    if (fwd < 5) return -1;                            // brak sygnału ≠ idealne dopasowanie
+    return max(0.0f, 20000 * ref / (fwd * (1 - LEVEL_SLOPE * (mhz - 0.5f))));
+}
+
+uint16_t xToSWR(float x) {                             // SWR x100
+    if (x < 0) return 1000;
+    uint16_t x0 = _calX[0], s0 = pgm_read_word(&CAL_SWR[0]);
     if (x <= x0) return s0;
     for (uint8_t k = 1; k < CAL_N; k++) {              // prosta między punktami tabeli
-        uint16_t x1 = pgm_read_word(&CAL_X[k]), s1 = pgm_read_word(&CAL_SWR[k]);
+        uint16_t x1 = _calX[k], s1 = pgm_read_word(&CAL_SWR[k]);
         if (x < x1) return s0 + (x - x0) * (s1 - s0) / (x1 - x0) + 0.5;
         x0 = x1; s0 = s1;
     }
     return 1000;
 }
 
+uint16_t calcSWR(float mhz) { return xToSWR(calcX(mhz)); }
+
 // ============================================================ rysowanie różnicowe
 inline uint8_t swrToY(uint16_t s) {
     int y = GRID_Y_MAX - ((int32_t)(s - 100) * Y_PER_SWR + 50) / 100;   // +50 = zaokrąglenie
     if (y <= GRID_Y_MIN)    y = GRID_Y_MIN + 1;
-    if (y >= GRID_Y_MAX - 3) y = GRID_Y_MAX - 3;
+    if (y >= GRID_Y_MAX - 1) y = GRID_Y_MAX - 2;       // ramka jest w wierszu GRID_Y_MAX - 1, wykres tuż nad nią
     return y;
 }
 
@@ -218,10 +353,10 @@ inline bool isVGrid(int px) { return px == X1_MID || px == X2_MID || px == X3_MI
 void eraseV(int px, int y0, int y1) {                  // zamaż z odtworzeniem siatki
     if (y1 < y0) return;
     bool vg = isVGrid(px);
-    if (vg) LCD.setColor(0, 200, 0); else LCD.setColor(0, 0, 0);
+    if (vg) color(C_GRID); else LCD.setColor(0, 0, 0);
     LCD.drawVLine(px, y0, y1 - y0 + 1);
     if (vg) return;
-    LCD.setColor(0, 200, 0);
+    color(C_GRID);
     if (Y_SWR2 >= y0 && Y_SWR2 <= y1) LCD.drawPixel(px, Y_SWR2);
     if (Y_SWR3 >= y0 && Y_SWR3 <= y1) LCD.drawPixel(px, Y_SWR3);
     if (Y_SWR5 >= y0 && Y_SWR5 <= y1) LCD.drawPixel(px, Y_SWR5);
@@ -239,7 +374,7 @@ void drawColumn(int c, uint8_t top, uint8_t bot) {     // top = 0 → pusta kolu
         else { eraseV(px, oT, min((int)oB, top - 1)); eraseV(px, max((int)oT, bot + 1), oB); }
     }
     if (top) {                                         // dorysuj to, czego nie było
-        LCD.setColor(255, 255, 0);
+        color(C_TRACE);
         if (!oT) LCD.drawVLine(px, top, bot - top + 1);
         else {
             int a = top, b = min((int)bot, oT - 1);
@@ -268,20 +403,14 @@ void drawTrace() { for (uint8_t i = 1; i < STEPS; i++) drawSegment(i); }
 // ============================================================ tekst
 // Każde pole pamięta, co jest na ekranie: rysowane są tylko zmienione znaki. Dzięki temu
 // rysowanie można przerwać w dowolnym miejscu – brakujące znaki dokończy następny skan.
-const uint8_t HDR_COLS = 53, AXIS_W = 6, CHAR_W = 6;
+const uint8_t HDR_COLS = 53, AXIS_W = 6;
 char _hdrTxt[HDR_COLS], _axisTxt[5][AXIS_W];
 
 void putText(char *shown, int x, int y, const char *s, bool yellow) {
     for (; *s; s++, shown++, x += CHAR_W) {
         if (*s == *shown) continue;
         if (uiPending()) return;
-        LCD.setColor(0, 0, 0);
-        LCD.drawBox(x, y - 10, CHAR_W, 12);
-        if (*s != ' ') {
-            LCD.setColor(255, 255, yellow ? 0 : 255);
-            LCD.setPrintPos(x, y);
-            LCD.print(*s);
-        }
+        LCD.drawChar(x, y, *s, yellow);
         *shown = *s;
     }
 }
@@ -295,7 +424,7 @@ void hdrNum(uint8_t col, double v, int8_t width, uint8_t prec) {
 }
 
 void drawGrid() {
-    LCD.setColor(0, 200, 0);
+    color(C_GRID);
     LCD.drawHLine(GRID_X_MIN + 1, Y_SWR2, GRID_WIDTH - 2);
     LCD.drawHLine(GRID_X_MIN + 1, Y_SWR3, GRID_WIDTH - 2);
     LCD.drawHLine(GRID_X_MIN + 1, Y_SWR5, GRID_WIDTH - 2);
@@ -303,12 +432,12 @@ void drawGrid() {
     LCD.drawVLine(X1_MID, GRID_Y_MIN + 1, GRID_HEIGHT - 2);
     LCD.drawVLine(X2_MID, GRID_Y_MIN + 1, GRID_HEIGHT - 2);
     LCD.drawVLine(X3_MID, GRID_Y_MIN + 1, GRID_HEIGHT - 2);
-    LCD.setColor(255, 255, 255);
+    color(C_TEXT);
     LCD.drawRFrame(GRID_X_MIN, GRID_Y_MIN, GRID_WIDTH, GRID_HEIGHT, 1);
 }
 
 void printStaticLabels() {
-    LCD.setColor(255, 255, 255);
+    color(C_TEXT);
     LCD.setPrintPos(GRID_X_MIN - 21, GRID_Y_MIN + 11); LCD.print(F("SWR"));
     LCD.setPrintPos(GRID_X_MIN - 9, Y_SWR8 + 4);      LCD.print('8');
     LCD.setPrintPos(GRID_X_MIN - 9, Y_SWR5 + 4);      LCD.print('5');
@@ -333,19 +462,19 @@ void printFreqScale() {                                // podziałka pod wykrese
 }
 
 // górna linia (etykiety białe, wartości żółte), ZOOM:0 = całe pasmo:
-// ZOOM:6  SPAN: 14.00 - 14.50 MHz SHIFT STEP:125.00 kHz
+// ZOOM:6  SPAN:14.00-14.50 MHz  SHIFT_STEP:125.00 kHz
 void printView() {
     double shift = ZOOM_SPANS[_zoom] / 4;              // o tyle przesuwa krótkie kliknięcie (MHz)
     bool   mhz   = shift >= 1;
     hdrText(0, "ZOOM:", false);        hdrNum(5, _zoom, 1, 0);
-    hdrText(8, "SPAN:", false);        hdrNum(14, _frqStart, 5, 2);
-    hdrText(20, "-", true);            hdrNum(22, _frqStop, 5, 2);
-    hdrText(28, "MHz", false);
-    hdrText(32, "SHIFT STEP:", false);
-    if (_zoom == 0) { hdrText(43, "   ---", true); hdrText(50, "   ", false); }   // całe pasmo – nie ma dokąd przesuwać
+    hdrText(8, "SPAN:", false);        hdrNum(13, _frqStart, 5, 2);
+    hdrText(18, "-", false);           hdrNum(19, _frqStop, -5, 2);   // -5 = do lewej, przy kresce
+    hdrText(25, "MHz", false);
+    hdrText(30, "SHIFT_STEP:", false);
+    if (_zoom == 0) { hdrText(41, "   ---", true); hdrText(48, "   ", false); }   // całe pasmo – nie ma dokąd przesuwać
     else {
-        hdrNum(43, mhz ? shift : shift * 1000, 6, 2);
-        hdrText(50, mhz ? "MHz" : "kHz", false);
+        hdrNum(41, mhz ? shift : shift * 1000, 6, 2);
+        hdrText(48, mhz ? "MHz" : "kHz", false);
     }
 }
 
@@ -455,7 +584,7 @@ void markResonances() {
         uint8_t i = 0;
         while (_labels[i].txt[0]) i++;
         _labels[i] = want[k];
-        LCD.setColor(255, 0, 0);
+        color(C_RED);
         LCD.drawVLine(want[k].x, GRID_Y_MIN - 3, 3);
         LCD.setPrintPos(labelX(want[k]), GRID_Y_MIN - 4);
         LCD.print(want[k].txt);
@@ -486,6 +615,16 @@ void onViewChanged(double oldStart, double oldStep) {
     printFreqScale();
 }
 
+// Czerwona kropka 6x6 na końcu górnej linii (wolne znaki 51-52): zmienia stan na początku i w połowie
+// skanu, czyli jedno mignięcie na skan. Zastygła = program stoi.
+void heartbeat(uint8_t i) {
+    if (i != 0 && i != STEPS / 2) return;
+    static bool on = false;
+    on = !on;
+    if (on) color(C_RED); else LCD.setColor(0, 0, 0);
+    LCD.drawBox(312, 0, 6, 6);
+}
+
 // ============================================================ skan
 bool performScan() {                                   // true = przerwany
     uint32_t w0 = frqToWord(_frqStart), dw = frqToWord(_frqStep);
@@ -498,9 +637,10 @@ bool performScan() {                                   // true = przerwany
 
         DDS_setWord(w0 + dw * i);
         adcStart();                                    // pomiar punktu i w tle...
+        heartbeat(i);
         if (i >= 2) drawSegment(i - 1);                // ...a w tym czasie rysujemy poprzedni
         while (!adcDone());
-        _swrArr[i] = calcSWR();
+        _swrArr[i] = calcSWR(_frqStart + _frqStep * i);
     }
     drawSegment(STEPS - 1);
 
@@ -511,23 +651,269 @@ bool performScan() {                                   // true = przerwany
     return false;
 }
 
+// ============================================================ kalibracja użytkownika
+// Nie zapisujemy surowych x, tylko skalujemy tabelę fabryczną stosunkiem pomiar / CAL_REF.
+// Dzięki temu pominięte rezystory dostają poprawkę od sąsiadów, a 50 i 75 Ω (prawie ten sam x)
+// zachowują bezpieczny odstęp z tabeli.
+const uint8_t  CAL_STEPS = 6;
+const uint16_t CAL_OHM[CAL_STEPS]  PROGMEM = {  50,  75,  100,  150,   250,   400 };
+const uint8_t  CAL_NODE[CAL_STEPS] PROGMEM = {   0,   1,    3,    4,     6,     7 };   // indeks w CAL_X
+const uint16_t CAL_REF[CAL_STEPS]  PROGMEM = { 106, 146, 2075, 5955, 10525, 13890 };   // średni x z kalibracja/raw_*.txt
+const uint16_t X_OPEN_MIN = 12500, X_OPEN_MAX = 35000; // test bez obciążenia: sprawny układ ma ~21000
+const uint8_t  CAL_LOW   = 2;                          // węzły 0-1: próg diody, osobna grupa poprawek
+const uint16_t CAL_GAP   = 50;                         // minimalny odstęp x między węzłami
+const uint16_t CAL_MAGIC = 0xCA02;                     // zmień przy zmianie wzoru na x, CAL_N lub CAL_SWR
+
+uint16_t calSum() {
+    uint16_t s = CAL_MAGIC;
+    for (uint8_t k = 0; k < CAL_N; k++) s = (s << 1 | s >> 15) ^ _calX[k];
+    return s;
+}
+
+// EEPROM: suma kontrolna, potem tabela. Czysty EEPROM (0xFF) nie przejdzie sumy.
+void loadCal() {
+    eeprom_read_block(_calX, (const void *)2, sizeof(_calX));
+    if (eeprom_read_word((const uint16_t *)0) != calSum()) memcpy_P(_calX, CAL_X, sizeof(_calX));
+}
+
+void saveCal() {
+    eeprom_update_block(_calX, (void *)2, sizeof(_calX));
+    eeprom_update_word((uint16_t *)0, calSum());       // suma na końcu: przerwany zapis = tabela fabryczna
+}
+
+void factoryCal() {
+    memcpy_P(_calX, CAL_X, sizeof(_calX));
+    saveCal();
+}
+
+float calRatio(const uint16_t *meas, uint8_t s) { return meas[s] / (float)pgm_read_word(&CAL_REF[s]); }
+
+void buildCal(const uint16_t *meas) {                  // meas: średni x na krok, 0 = pominięty
+    uint16_t prev = 0;
+    for (uint8_t k = 0; k < CAL_N; k++) {
+        int8_t lo = -1, hi = -1;                       // zmierzeni sąsiedzi z tej samej grupy
+        for (uint8_t s = 0; s < CAL_STEPS; s++) {
+            uint8_t node = pgm_read_byte(&CAL_NODE[s]);
+            if (!meas[s] || (node < CAL_LOW) != (k < CAL_LOW)) continue;
+            if (node <= k) lo = s;
+            if (node >= k && hi < 0) hi = s;
+        }
+        if (lo < 0) lo = hi;
+        if (hi < 0) hi = lo;
+        float r = 1;                                   // nikogo w grupie = wartość fabryczna
+        if (lo >= 0) {
+            r = calRatio(meas, lo);
+            uint8_t nl = pgm_read_byte(&CAL_NODE[lo]), nh = pgm_read_byte(&CAL_NODE[hi]);
+            if (nh > nl) r += (calRatio(meas, hi) - r) * (k - nl) / (nh - nl);
+        }
+        float v = min(60000.0f, pgm_read_word(&CAL_X[k]) * r);
+        if (v < prev + CAL_GAP) v = prev + CAL_GAP;    // tabela musi rosnąć (dzielenie w xToSWR)
+        _calX[k] = prev = v;
+    }
+}
+
+// Średni x z całego pasma (~0,2 s na przebieg), < 0 = brak sygnału.
+float measureX(uint8_t passes) {
+    uint32_t w0 = frqToWord(DDS_FRQ_MIN), dw = frqToWord((DDS_FRQ_MAX - DDS_FRQ_MIN) / (STEPS - 1));
+    float sum = 0;
+    for (uint8_t p = 0; p < passes; p++) {
+        DDS_setWord(w0);
+        delay(2);
+        for (uint8_t i = 0; i < STEPS; i++) {
+            DDS_setWord(w0 + dw * i);
+            adcStart();
+            heartbeat(i);
+            while (!adcDone());
+            float x = calcX(DDS_FRQ_MIN + (DDS_FRQ_MAX - DDS_FRQ_MIN) / (STEPS - 1) * i);
+            if (x < 0) return -1;
+            sum += x;
+        }
+    }
+    return sum / ((uint16_t)passes * STEPS);
+}
+
+enum { EV_NONE, EV_RIGHT, EV_LEFT, EV_RIGHT_LONG, EV_LEFT_LONG, EV_BOTH };
+
+uint8_t calEvent() {                                   // te same zdarzenia co pollUI(), inne znaczenie
+    noInterrupts();
+    int8_t z = _uiZoom, p = _uiPan;
+    bool both = _uiFull;
+    _uiZoom = _uiPan = 0; _uiFull = false;
+    interrupts();
+    if (both) return EV_BOTH;
+    if (z) return z > 0 ? EV_RIGHT_LONG : EV_LEFT_LONG;
+    if (p) return p > 0 ? EV_RIGHT : EV_LEFT;
+    return EV_NONE;
+}
+
+// Ekrany kalibracji rysują tylko zmienione znaki. Pamięć znaków leży w buforach wykresu
+// (_colTop/_colBot), którego tu nie ma; bit 7 = kolor żółty.
+const uint8_t CAL_COLS = 38, CAL_ROWS = 9;
+const uint8_t CAL_ROWS_TOP = COLS / CAL_COLS;          // tyle wierszy mieści _colTop, reszta w _colBot
+
+inline uint8_t *calRow(uint8_t row) {
+    return row < CAL_ROWS_TOP ? _colTop + row * CAL_COLS : _colBot + (row - CAL_ROWS_TOP) * CAL_COLS;
+}
+
+// cały wiersz: tekst z flash + dopisek z RAM, reszta spacje
+void calLine(uint8_t row, const __FlashStringHelper *text, bool yellow = false, const char *tail = "") {
+    const char *s = (const char *)text;
+    uint8_t *shown = calRow(row);
+    for (uint8_t col = 0; col < CAL_COLS; col++, shown++) {
+        char c = pgm_read_byte(s);
+        if (c) s++;
+        else if (*tail) c = *tail++;
+        else c = ' ';
+        uint8_t cell = (yellow && c != ' ') ? c | 0x80 : c;
+        if (cell == *shown) continue;
+        LCD.drawChar(20 + col * CHAR_W, 40 + row * 22, c, yellow);
+        *shown = cell;
+    }
+}
+
+void calLive(bool test) {                              // SWR na żywo; test = z oceną dla 25 Ω
+    char buf[12];
+    uint16_t s = (xToSWR(measureX(1)) + 2) / 5 * 5;
+    dtostrf(s / 100.0, 5, 2, buf);
+    if (test) strcat_P(buf, s >= 160 && s <= 220 ? PSTR("  OK") : PSTR("  --"));
+    calLine(4, F("SWR teraz: "), true, buf);
+}
+
+// Bez obciążenia wszystko się odbija. Martwy detektor REF wyglądałby na co dzień jak idealna
+// antena (SWR 1), dlatego sprawdzamy surowe x, niezależne od zapisanej kalibracji.
+// false = wyjście bez zapisu
+bool calOpenTest() {
+    calLine(0, F("KALIBRACJA  TEST"), true);
+    calLine(2, F("Odlacz wszystko od gniazda"));
+    calLine(3, F(""));
+    calLine(6, F("Krotki prawy = sprawdz"));
+    calLine(7, F("Krotki lewy  = pomin"));
+    calLine(8, F("Dlugi lewy   = wyjdz bez zapisu"));
+    for (;;) {
+        calLive(false);
+        uint8_t ev = calEvent();
+        if (ev == EV_LEFT_LONG) return false;
+        if (ev == EV_LEFT) return true;
+        if (ev != EV_RIGHT) continue;
+        calLine(3, F("Mierze..."), true);
+        float x = measureX(2);
+        if (x >= X_OPEN_MIN && x <= X_OPEN_MAX) return true;
+        if (x >= 0 && x < X_OPEN_MIN) calLine(3, F("Blad! Sprawdz detektor REF (A0)"), true);
+        else                          calLine(3, F("Blad! Sprawdz DDS i detektor FWD (A1)"), true);
+    }
+}
+
+// false = wyjście bez zapisu
+bool calSteps() {
+    uint16_t meas[CAL_STEPS] = { 0 };
+    calLine(6, F("Krotki prawy = zmierz"));
+    calLine(7, F("Krotki lewy  = pomin"));
+    calLine(8, F("Dlugi lewy   = wyjdz bez zapisu"));
+    for (uint8_t step = 0; step < CAL_STEPS; step++) {
+        char no[] = { char('1' + step), '/', '0' + CAL_STEPS, 0 }, ohm[8];
+        calLine(0, F("KALIBRACJA  "), true, no);
+        utoa(pgm_read_word(&CAL_OHM[step]), ohm, 10);
+        strcat_P(ohm, PSTR(" om"));
+        calLine(2, F("Podlacz rezystor "), false, ohm);
+        calLine(3, F(""));
+
+        for (bool next = false; !next; ) {
+            calLive(false);
+            uint8_t ev = calEvent();
+            if (ev == EV_LEFT_LONG) return false;
+            if (ev == EV_LEFT) next = true;
+            if (ev != EV_RIGHT) continue;
+            calLine(3, F("Mierze..."), true);
+            float x = measureX(4);
+            if (x >= 0) {
+                meas[step] = constrain(x, 1.0f, 60000.0f);
+                next = true;
+            } else calLine(3, F("Brak sygnalu - zmierz jeszcze raz"), true);
+        }
+    }
+    buildCal(meas);
+    return true;
+}
+
+// 25 Ω nie wchodzi do tabeli: ma ten sam SWR co 100 Ω, więc jest niezależnym testem wyniku.
+bool calFinish() {                                     // true = zapisz
+    calLine(0, F("KALIBRACJA  KONIEC"), true);
+    calLine(2, F("Test (opcjonalny): podlacz 25 om"));
+    calLine(3, F("SWR powinien byc od 1.60 do 2.20"));
+    calLine(6, F("Dlugi prawy  = zapisz"));
+    calLine(7, F("Dlugi lewy   = wyjdz bez zapisu"));
+    calLine(8, F(""));
+    for (;;) {
+        calLive(true);
+        uint8_t ev = calEvent();
+        if (ev == EV_RIGHT_LONG) return true;
+        if (ev == EV_LEFT_LONG)  return false;
+    }
+}
+
+void calibrate() {
+    LCD.clearScreen();
+    for (uint8_t k = 0; k < CAL_ROWS; k++) memset(calRow(k), ' ', CAL_COLS);
+    calLine(0, F("KALIBRACJA"), true);
+    calLine(2, F("Przygotuj rezystory bezindukcyjne:"));
+    calLine(3, F("50, 75, 100, 150, 250, 400 om"));
+    calLine(4, F("Minimum: 50, 100 i 250 om"));
+    calLine(6, F("Krotki prawy = start"));
+    calLine(7, F("Krotki lewy  = wyjscie"));
+    calLine(8, F("Oba naraz    = przywroc fabryczna"));
+    while (_chord);                                    // puszczenie przycisków po wejściu
+    calEvent();
+
+    uint8_t ev;
+    while ((ev = calEvent()) == EV_NONE);
+    bool save = ev == EV_BOTH;
+    if (save) factoryCal();
+    else if (ev == EV_RIGHT && calOpenTest() && calSteps() && calFinish()) { saveCal(); save = true; }
+    if (save) {
+        for (uint8_t k = 0; k < CAL_ROWS; k++) calLine(k, k == 4 ? F("Zapisano") : F(""), true);
+        delay(1000);
+    }
+    memset(_colTop, 0, sizeof(_colTop));               // oddaj bufory wykresowi (0 = pusta kolumna)
+    memset(_colBot, 0, sizeof(_colBot));
+}
+
+static_assert(CAL_ROWS <= CAL_ROWS_TOP * 2, "pamiec znakow kalibracji nie miesci sie w buforach wykresu");
+
 // ============================================================ setup / loop
+void splash() {
+    color(C_TRACE);
+    LCD.setPrintPos(110, 118); LCD.print(F("Arduino SWR Scanner"));
+    LCD.setPrintPos(126, 132); LCD.print(F("SQ9ATK  v2"));
+}
+
 void setup() {
     pinMode(PIN_LEFT, INPUT_PULLUP);
     pinMode(PIN_RIGHT, INPUT_PULLUP);
 
     LCD.begin(UCG_FONT_MODE_TRANSPARENT);
+    uint8_t th = eeprom_read_byte(EE_THEME);
+    setTheme(th < THEMES ? th : 0);                    // czysty EEPROM = 255
     LCD.setRotate90();
     LCD.setFont(ucg_font_6x13_mf);
     LCD.clearScreen();
-    LCD.setColor(255, 255, 0);
-    LCD.setPrintPos(110, 118); LCD.print(F("Arduino SWR Scanner"));
-    LCD.setPrintPos(126, 132); LCD.print(F("SQ9ATK  v2"));
+    splash();
 
     analogReference(INTERNAL);
     analogRead(A0); analogRead(A1);                    // ustalenie napięcia odniesienia
     DDS_init();
+    loadCal();
+    OCR0A = 128; TIMSK0 |= _BV(OCIE0A);                // start próbkowania przycisków
     delay(1500);
+    if (_chord) { calibrate(); loadCal(); }            // oba trzymane od włączenia; loadCal = cofa niezapisane
+    else if (btnR.pressed && btnR.longFired) {         // sam prawy = kolejne schematy, aż puścisz
+        do {
+            setTheme((_theme + 1) % THEMES);
+            splash();
+            for (uint16_t ms = 0; ms < 1000 && btnR.pressed; ms++) delay(1);
+        } while (btnR.pressed);
+        eeprom_update_byte(EE_THEME, _theme);
+    }
+    calEvent();                                        // kliknięcia sprzed startu nie ruszają widoku
 
     applyView();
     LCD.clearScreen();
@@ -535,8 +921,6 @@ void setup() {
     printStaticLabels();
     printFreqScale();
     printView();
-
-    OCR0A = 128; TIMSK0 |= _BV(OCIE0A);                // start próbkowania przycisków
 }
 
 void loop() {
